@@ -281,6 +281,219 @@ function solvePuzzle(puzzle, budget) {
   return solved ?? bestPartial ?? new Int8Array(W * H);
 }
 
+// ---- large puzzles: belief propagation + belief-guided search ---------------
+// For the 60-70 class puzzles the line-DFS above stalls: row/column coupling
+// is too strong.  Instead we run loopy belief propagation where each line is
+// a factor whose exact marginals come from a forward/backward DP over the
+// line's block automaton (arrangements weighted by the incoming messages).
+// BP beliefs are only a guide: an exact DFS with incremental line
+// propagation (seeded by the changed cell) branches on the unknown cell
+// whose belief is most polarised and tries the believed value first.  If
+// that search exhausts its node budget, a greedy decimation phase (batch-fix
+// the most polarised cells, snapshot per round) shrinks the puzzle, and the
+// DFS retries from there and from earlier snapshots.  All budgets are node /
+// iteration counters, never the clock, so runs are deterministic.
+function solveLargeBP(puzzle) {
+  const { width: W, height: H, rows, cols } = puzzle;
+  const N = W * H;
+  function buildAuto(clue) {
+    const k = clue.length;
+    const gapId = (j) => j;
+    let S = k + 1;
+    const runBase = [];
+    for (let j = 0; j < k; j++) { runBase.push(S); S += clue[j]; }
+    const runId = (j, t) => runBase[j] + t - 1;
+    const onF = new Int32Array(S).fill(-1), onE = new Int32Array(S).fill(-1);
+    for (let j = 0; j <= k; j++) { onE[gapId(j)] = gapId(j); if (j < k) onF[gapId(j)] = runId(j, 1); }
+    for (let j = 0; j < k; j++) for (let t = 1; t <= clue[j]; t++) { const s = runId(j, t); if (t < clue[j]) onF[s] = runId(j, t + 1); else onE[s] = gapId(j + 1); }
+    const accept = new Uint8Array(S);
+    accept[gapId(k)] = 1;
+    if (k > 0) accept[runId(k - 1, clue[k - 1])] = 1;
+    return { S, onF, onE, accept, start: 0 };
+  }
+  const rowAuto = rows.map(buildAuto), colAuto = cols.map(buildAuto);
+  let maxS = 0;
+  for (const a of rowAuto) maxS = Math.max(maxS, a.S);
+  for (const a of colAuto) maxS = Math.max(maxS, a.S);
+  const maxL = Math.max(W, H);
+  const alpha = new Float64Array((maxL + 1) * maxS), beta = new Float64Array((maxL + 1) * maxS);
+  const inp = new Float64Array(maxL), marg = new Float64Array(maxL);
+  // Posterior P(filled) per cell of one line under per-cell priors p, or
+  // false when the line admits no arrangement at all.
+  function lineMarginal(auto, p, L, out) {
+    const { S, onF, onE, accept, start } = auto;
+    alpha.fill(0, 0, (L + 1) * S); beta.fill(0, 0, (L + 1) * S);
+    alpha[start] = 1;
+    for (let i = 0; i < L; i++) {
+      const pf = p[i], pe = 1 - pf, base = i * S, nb = (i + 1) * S;
+      for (let s = 0; s < S; s++) {
+        const a = alpha[base + s]; if (a === 0) continue;
+        const nf = onF[s]; if (nf >= 0) alpha[nb + nf] += a * pf;
+        const ne = onE[s]; if (ne >= 0) alpha[nb + ne] += a * pe;
+      }
+      let mx = 0; for (let s = 0; s < S; s++) if (alpha[nb + s] > mx) mx = alpha[nb + s];
+      if (mx === 0) return false;
+      const inv = 1 / mx; for (let s = 0; s < S; s++) alpha[nb + s] *= inv;
+    }
+    let tot = 0; for (let s = 0; s < S; s++) if (accept[s]) tot += alpha[L * S + s];
+    if (tot === 0) return false;
+    for (let s = 0; s < S; s++) beta[L * S + s] = accept[s] ? 1 : 0;
+    for (let i = L - 1; i >= 0; i--) {
+      const pf = p[i], pe = 1 - pf, base = i * S, nb = (i + 1) * S;
+      for (let s = 0; s < S; s++) {
+        let v = 0;
+        const nf = onF[s]; if (nf >= 0) v += pf * beta[nb + nf];
+        const ne = onE[s]; if (ne >= 0) v += pe * beta[nb + ne];
+        beta[base + s] = v;
+      }
+      let mx = 0; for (let s = 0; s < S; s++) if (beta[base + s] > mx) mx = beta[base + s];
+      if (mx > 0) { const inv = 1 / mx; for (let s = 0; s < S; s++) beta[base + s] *= inv; }
+    }
+    for (let i = 0; i < L; i++) {
+      const pf = p[i], base = i * S, nb = (i + 1) * S;
+      let f = 0, tt = 0;
+      for (let s = 0; s < S; s++) {
+        const a = alpha[base + s]; if (a === 0) continue;
+        const nf = onF[s]; if (nf >= 0) { const w = a * pf * beta[nb + nf]; f += w; tt += w; }
+        const ne = onE[s]; if (ne >= 0) tt += a * (1 - pf) * beta[nb + ne];
+      }
+      out[i] = tt > 0 ? f / tt : p[i];
+    }
+    return true;
+  }
+  // Exact line propagation; seeds mark the lines dirtied by the last change
+  // (null seeds = every line dirty, for a fresh grid).
+  function propagate(grid, seedR, seedC) {
+    const dirtyR = seedR ? Uint8Array.from(seedR) : new Uint8Array(H).fill(1);
+    const dirtyC = seedC ? Uint8Array.from(seedC) : new Uint8Array(W).fill(1);
+    while (true) {
+      let changed = false;
+      for (let y = 0; y < H; y++) {
+        if (!dirtyR[y]) continue; dirtyR[y] = 0;
+        for (let x = 0; x < W; x++) inp[x] = grid[y * W + x] === FILLED ? 1 : grid[y * W + x] === EMPTY ? 0 : 0.5;
+        if (!lineMarginal(rowAuto[y], inp, W, marg)) return false;
+        for (let x = 0; x < W; x++) { const idx = y * W + x; if (grid[idx] === UNKNOWN) { if (marg[x] === 1) { grid[idx] = FILLED; changed = true; dirtyC[x] = 1; } else if (marg[x] === 0) { grid[idx] = EMPTY; changed = true; dirtyC[x] = 1; } } }
+      }
+      for (let x = 0; x < W; x++) {
+        if (!dirtyC[x]) continue; dirtyC[x] = 0;
+        for (let y = 0; y < H; y++) inp[y] = grid[y * W + x] === FILLED ? 1 : grid[y * W + x] === EMPTY ? 0 : 0.5;
+        if (!lineMarginal(colAuto[x], inp, H, marg)) return false;
+        for (let y = 0; y < H; y++) { const idx = y * W + x; if (grid[idx] === UNKNOWN) { if (marg[y] === 1) { grid[idx] = FILLED; changed = true; dirtyR[y] = 1; } else if (marg[y] === 0) { grid[idx] = EMPTY; changed = true; dirtyR[y] = 1; } } }
+      }
+      if (!changed) return true;
+    }
+  }
+  const clampP = (v) => Math.min(1 - 1e-7, Math.max(1e-7, v));
+  const mR = new Float64Array(N).fill(0.5), mC = new Float64Array(N).fill(0.5);
+  const belief = new Float64Array(N).fill(0.5);
+  function runBP(grid, iters) {
+    for (let it = 0; it < iters; it++) {
+      for (let y = 0; y < H; y++) {
+        for (let x = 0; x < W; x++) { const idx = y * W + x; inp[x] = grid[idx] === FILLED ? 1 : grid[idx] === EMPTY ? 0 : mC[idx]; }
+        if (!lineMarginal(rowAuto[y], inp, W, marg)) return false;
+        for (let x = 0; x < W; x++) {
+          const idx = y * W + x; if (grid[idx] !== UNKNOWN) continue;
+          const inn = inp[x];
+          let eo = (marg[x] / (1 - marg[x])) / (inn / (1 - inn));
+          if (!isFinite(eo) || isNaN(eo)) eo = marg[x] > 0.5 ? 1e7 : 1e-7;
+          const ext = clampP(eo / (1 + eo)), old = mR[idx];
+          const a = Math.sqrt(old * ext), b = Math.sqrt((1 - old) * (1 - ext));
+          mR[idx] = clampP(a / (a + b));
+        }
+      }
+      for (let x = 0; x < W; x++) {
+        for (let y = 0; y < H; y++) { const idx = y * W + x; inp[y] = grid[idx] === FILLED ? 1 : grid[idx] === EMPTY ? 0 : mR[idx]; }
+        if (!lineMarginal(colAuto[x], inp, H, marg)) return false;
+        for (let y = 0; y < H; y++) {
+          const idx = y * W + x; if (grid[idx] !== UNKNOWN) continue;
+          const inn = inp[y];
+          let eo = (marg[y] / (1 - marg[y])) / (inn / (1 - inn));
+          if (!isFinite(eo) || isNaN(eo)) eo = marg[y] > 0.5 ? 1e7 : 1e-7;
+          const ext = clampP(eo / (1 + eo)), old = mC[idx];
+          const a = Math.sqrt(old * ext), b = Math.sqrt((1 - old) * (1 - ext));
+          mC[idx] = clampP(a / (a + b));
+        }
+      }
+    }
+    for (let i = 0; i < N; i++) {
+      if (grid[i] === FILLED) belief[i] = 1;
+      else if (grid[i] === EMPTY) belief[i] = 0;
+      else { const o = (mR[i] / (1 - mR[i])) * (mC[i] / (1 - mC[i])); belief[i] = o / (1 + o); }
+    }
+    return true;
+  }
+  // Exact DFS guided by a fixed belief array; incremental propagation.
+  function dfsBelief(startGrid, bel, nodeCap, counter) {
+    function dfs(grid, seedR, seedC) {
+      if (++counter.n > nodeCap) { counter.capped = true; return null; }
+      if (!propagate(grid, seedR, seedC)) return null;
+      let bi = -1, bv = -1, unknowns = 0;
+      for (let i = 0; i < N; i++) if (grid[i] === UNKNOWN) { unknowns++; const v = Math.abs(bel[i] - 0.5); if (v > bv) { bv = v; bi = i; } }
+      if (unknowns === 0) return grid;
+      const first = bel[bi] > 0.5 ? FILLED : EMPTY, second = bel[bi] > 0.5 ? EMPTY : FILLED;
+      for (const v of [first, second]) {
+        const g2 = grid.slice(); g2[bi] = v;
+        const sR = new Uint8Array(H), sC = new Uint8Array(W);
+        sR[(bi / W) | 0] = 1; sC[bi % W] = 1;
+        const r = dfs(g2, sR, sC);
+        if (r) return r;
+        if (counter.capped) return null;
+      }
+      return null;
+    }
+    return dfs(startGrid.slice(), null, null);
+  }
+  const countUnknown = (g) => { let u = 0; for (let i = 0; i < N; i++) if (g[i] === UNKNOWN) u++; return u; };
+  const grid = new Int8Array(N);
+  if (!propagate(grid)) return null;
+  if (countUnknown(grid) === 0) return grid;
+  // Stage 1: one BP run on the propagated grid, then belief-guided DFS.
+  if (runBP(grid, 25)) {
+    const counter = { n: 0, capped: false };
+    const r = dfsBelief(grid, belief, 80000, counter);
+    if (r) return r;
+    if (process.env.NONOGRAM_DEBUG) console.error(`largeBP stage1 nodes=${counter.n} capped=${counter.capped}`);
+  }
+  // Stage 2: greedy decimation rounds with per-round snapshots.
+  const snapshots = [];
+  let cur = grid.slice();
+  for (let round = 0; round < 40; round++) {
+    const unknowns = countUnknown(cur);
+    if (unknowns === 0) return cur;
+    if (unknowns <= 350) break;
+    if (!runBP(cur, 12)) break;
+    let applied = false;
+    for (const th of [0.999, 0.995, 0.99, 0.98, 0.95, 0.9]) {
+      const cand = [];
+      for (let i = 0; i < N; i++) if (cur[i] === UNKNOWN && (belief[i] > th || belief[i] < 1 - th)) cand.push(i);
+      if (cand.length === 0) continue;
+      cand.sort((a, b) => Math.abs(belief[b] - 0.5) - Math.abs(belief[a] - 0.5));
+      const take = cand.slice(0, 120);
+      snapshots.push({ grid: cur.slice(), belief: belief.slice() });
+      const g2 = cur.slice();
+      const sR = new Uint8Array(H), sC = new Uint8Array(W);
+      for (const i of take) { g2[i] = belief[i] > 0.5 ? FILLED : EMPTY; sR[(i / W) | 0] = 1; sC[i % W] = 1; }
+      if (propagate(g2, sR, sC)) { cur = g2; applied = true; break; }
+      snapshots.pop();
+    }
+    if (!applied) break;
+  }
+  // Stage 3: DFS from the decimated state, then from snapshots (newest first).
+  if (runBP(cur, 15)) {
+    const counter = { n: 0, capped: false };
+    const r = dfsBelief(cur, belief, 150000, counter);
+    if (r) return r;
+    if (process.env.NONOGRAM_DEBUG) console.error(`largeBP stage3 nodes=${counter.n} capped=${counter.capped}`);
+  }
+  for (let s = snapshots.length - 1; s >= 0; s--) {
+    const counter = { n: 0, capped: false };
+    const r = dfsBelief(snapshots[s].grid, snapshots[s].belief, 150000, counter);
+    if (r) return r;
+    if (process.env.NONOGRAM_DEBUG) console.error(`largeBP snapshot ${s} nodes=${counter.n} capped=${counter.capped}`);
+  }
+  return null;
+}
+
 function verify(puzzle, grid) {
   const { width: W, height: H, rows, cols } = puzzle;
   const clueOf = (cells) => { const o = []; let r = 0; for (const c of cells) { if (c === FILLED) r++; else if (r) { o.push(r); r = 0; } } if (r) o.push(r); return o; };
@@ -302,7 +515,13 @@ ids.forEach((id, n) => {
   const [width, height] = lines[0].split(' ').map(Number);
   const clue = (l) => (l.trim() === '0' ? [] : l.trim().split(/\s+/).map(Number));
   const puzzle = { width, height, rows: lines.slice(1, 1 + height).map(clue), cols: lines.slice(1 + height, 1 + height + width).map(clue) };
-  const grid = solvePuzzle(puzzle, process.env.NONOGRAM_BUDGET_ALL ? Number(process.env.NONOGRAM_BUDGET_ALL) : (BUDGETS[n] ?? 2000000));
+  let grid = null;
+  if (width * height >= 2500 && !process.env.NONOGRAM_BUDGET_ALL) {
+    grid = solveLargeBP(puzzle);
+    if (grid && !verify(puzzle, grid)) grid = null;
+    if (process.env.NONOGRAM_DEBUG) console.error(`${id}: largeBP ${grid ? 'solved' : 'failed, falling back'}`);
+  }
+  if (!grid) grid = solvePuzzle(puzzle, process.env.NONOGRAM_BUDGET_ALL ? Number(process.env.NONOGRAM_BUDGET_ALL) : (BUDGETS[n] ?? 2000000));
   const out = [];
   for (let y = 0; y < height; y++) { let row = ''; for (let x = 0; x < width; x++) row += grid[y * width + x] === FILLED ? '#' : '.'; out.push(row); }
   mkdirSync(join(O, id), { recursive: true });
